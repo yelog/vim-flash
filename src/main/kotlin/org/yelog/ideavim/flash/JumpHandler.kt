@@ -1,5 +1,6 @@
 package org.yelog.ideavim.flash
 
+import com.intellij.ide.IdeEventQueue
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.DataContext
@@ -13,9 +14,12 @@ import com.intellij.openapi.command.UndoConfirmationPolicy
 import com.intellij.openapi.editor.Caret
 import com.intellij.openapi.editor.Document
 import com.intellij.openapi.editor.Editor
+import com.intellij.openapi.editor.EditorFactory
 import com.intellij.openapi.editor.actionSystem.*
 import com.intellij.openapi.editor.event.DocumentEvent
 import com.intellij.openapi.editor.event.DocumentListener
+import com.intellij.openapi.editor.event.EditorFactoryEvent
+import com.intellij.openapi.editor.event.EditorFactoryListener
 import com.intellij.openapi.editor.markup.HighlighterLayer
 import com.intellij.openapi.editor.markup.HighlighterTargetArea
 import com.intellij.openapi.editor.markup.RangeHighlighter
@@ -28,6 +32,7 @@ import org.yelog.ideavim.flash.action.TreesitterFinder
 import org.yelog.ideavim.flash.action.VimF
 import org.yelog.ideavim.flash.utils.notify
 import java.awt.Color
+import java.awt.Component
 import java.awt.KeyboardFocusManager
 import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.TextEditor
@@ -55,6 +60,7 @@ object JumpHandler : TypedActionHandler {
     private var remoteAwaitingReturn: Boolean = false
     private var isCanvasAdded = false
     private var activeEditor: Editor? = null
+    private var sessionDisposable: Disposable? = null
     private var vimModeTimeoutFuture: ScheduledFuture<*>? = null
     private var enterDispatcherAdded = false
     private val enterConfirmState = EnterConfirmState()
@@ -70,6 +76,24 @@ object JumpHandler : TypedActionHandler {
     // Record the string being currently searched
     private var searchString = ""
 
+    // IdeaVim can handle these as shortcuts before Swing or the editor action handlers see them.
+    private val cancelKeyDispatcher = IdeEventQueue.EventDispatcher { event ->
+        if (event !is KeyEvent || event.id != KeyEvent.KEY_PRESSED || event.isConsumed || event.modifiersEx != 0 ||
+            (event.keyCode != KeyEvent.VK_ESCAPE && event.keyCode != KeyEvent.VK_BACK_SPACE)) {
+            return@EventDispatcher false
+        }
+        val editor = activeEditor ?: return@EventDispatcher false
+        if (!editor.ownsFocus(KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner)) {
+            return@EventDispatcher false
+        }
+        event.consume()
+        stop(editor)
+        true
+    }
+
+    private fun Editor.ownsFocus(component: Component?): Boolean =
+        component != null && (component === contentComponent || contentComponent.isAncestorOf(component))
+
     private val enterKeyDispatcher = java.awt.KeyEventDispatcher { event ->
         if (!isStart || event.id != KeyEvent.KEY_PRESSED || event.keyCode != KeyEvent.VK_ENTER) {
             return@KeyEventDispatcher false
@@ -79,7 +103,7 @@ object JumpHandler : TypedActionHandler {
         }
         val editor = activeEditor ?: return@KeyEventDispatcher false
         val focusOwner = KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
-        if (focusOwner == null || (focusOwner != editor.contentComponent && !editor.contentComponent.isAncestorOf(focusOwner))) {
+        if (!editor.ownsFocus(focusOwner)) {
             return@KeyEventDispatcher false
         }
         if (!enterConfirmState.shouldHandleEnter()) {
@@ -278,18 +302,24 @@ object JumpHandler : TypedActionHandler {
         }
     }
 
-    // When the Escape key is pressed
-    private val escActionHandler: EditorActionHandler = object : EditorActionHandler() {
-        override fun doExecute(editor: Editor, caret: Caret?, dataContext: DataContext) {
-            stop(editor)
-        }
-    }
+    // Keep explicitly invoked editor actions working too (e.g. a different shortcut bound to EditorEscape).
+    private fun installCancelAction(manager: EditorActionManager, actionId: String): EditorActionHandler {
+        val original = manager.getActionHandler(actionId)
+        manager.setActionHandler(actionId, object : EditorActionHandler() {
+            private fun targetsFlash(editor: Editor): Boolean {
+                if (!isStart || editor !== activeEditor) return false
+                val focus = KeyboardFocusManager.getCurrentKeyboardFocusManager().focusOwner
+                return focus == null || editor.ownsFocus(focus)
+            }
 
-    // When the Delete key is pressed
-    private val backSpaceActionHandler: EditorActionHandler = object : EditorActionHandler() {
-        override fun doExecute(editor: Editor, caret: Caret?, dataContext: DataContext) {
-            stop(editor)
-        }
+            override fun isEnabledForCaret(editor: Editor, caret: Caret, dataContext: DataContext): Boolean =
+                targetsFlash(editor) || original.isEnabled(editor, caret, dataContext)
+
+            override fun doExecute(editor: Editor, caret: Caret?, dataContext: DataContext) {
+                if (targetsFlash(editor)) stop(editor) else original.execute(editor, caret, dataContext)
+            }
+        })
+        return original
     }
 
     // When the Enter key is pressed
@@ -443,10 +473,16 @@ object JumpHandler : TypedActionHandler {
         val typedAction = TypedAction.getInstance()
         mOldTypedHandler = typedAction.rawHandler
         typedAction.setupRawHandler(this)
-        mOldEscActionHandler = manager.getActionHandler(IdeActions.ACTION_EDITOR_ESCAPE)
-        manager.setActionHandler(IdeActions.ACTION_EDITOR_ESCAPE, escActionHandler)
-        mOldBackSpaceActionHandler = manager.getActionHandler(IdeActions.ACTION_EDITOR_BACKSPACE)
-        manager.setActionHandler(IdeActions.ACTION_EDITOR_BACKSPACE, backSpaceActionHandler)
+        mOldEscActionHandler = installCancelAction(manager, IdeActions.ACTION_EDITOR_ESCAPE)
+        mOldBackSpaceActionHandler = installCancelAction(manager, IdeActions.ACTION_EDITOR_BACKSPACE)
+        val session = Disposer.newDisposable("vim-flash-session")
+        sessionDisposable = session
+        IdeEventQueue.getInstance().addDispatcher(cancelKeyDispatcher, session)
+        EditorFactory.getInstance().addEditorFactoryListener(object : EditorFactoryListener {
+            override fun editorReleased(event: EditorFactoryEvent) {
+                if (event.editor === editor) stop(editor)
+            }
+        }, session)
         val useEnterConfirm = enterConfirmState.start(mode.supportsEnterConfirm(), config.enterConfirmsNearestMatch) { arm ->
             ApplicationManager.getApplication().invokeLater({
                 arm()
@@ -491,6 +527,8 @@ object JumpHandler : TypedActionHandler {
     private fun stop(editor: Editor) {
         if (isStart) {
             isStart = false
+            sessionDisposable?.let(Disposer::dispose)
+            sessionDisposable = null
             val manager = EditorActionManager.getInstance()
             TypedAction.getInstance().setupRawHandler(mOldTypedHandler!!)
             if (mOldEscActionHandler != null) {
